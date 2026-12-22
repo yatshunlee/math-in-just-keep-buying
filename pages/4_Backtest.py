@@ -615,12 +615,11 @@ regime_fig.add_trace(go.Scatter(x=regime.index, y=regime["drawdown"] * 100, mode
 regime_fig.add_hline(y=0, line_color="black", line_width=0.8, row=2, col=1)
 
 regime_fig.update_layout(
-    title=f"{ref_labels[ref_ticker]} ({ref_ticker}) price trend and regime",
     shapes=shapes,
     height=620,
-    margin=dict(l=20, r=20, t=45, b=20),
+    margin=dict(l=20, r=20, t=20, b=70),
     hovermode="x unified",
-    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0),
 )
 regime_fig.update_yaxes(type="log", title_text="Adjusted close (log scale)", row=1, col=1)
 regime_fig.update_yaxes(title_text="Drawdown (%)", row=2, col=1)

@@ -1,4 +1,6 @@
-import altair as alt
+import numpy as np
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 from core.earnings import simulate_earnings
@@ -79,64 +81,209 @@ if not negative.empty:
         "The shortfall is implicitly funded from other money, which this model does not track."
     )
 
-long = result.schedule.melt(
-    id_vars=["year", "salary"],
-    value_vars=["take_home", "contribution", "insurance", "investment_return"],
-    var_name="component",
-    value_name="amount",
+currency = st.session_state.get("currency", "HK$")
+schedule = result.schedule
+years_x = schedule["year"].astype(str).tolist()
+
+
+def compact_money(value: float) -> str:
+    """Short bar labels that stay readable when amounts reach millions."""
+    sign = "-" if value < 0 else ""
+    amount = abs(value)
+    for suffix, divisor in [("B", 1e9), ("M", 1e6), ("k", 1e3)]:
+        if amount >= divisor:
+            number = f"{amount / divisor:,.1f}".rstrip("0").rstrip(".")
+            return f"{sign}{currency}{number}{suffix}"
+    return f"{sign}{currency}{amount:,.0f}"
+
+
+st.subheader("Annual income breakdown")
+label_mode = st.selectbox(
+    "Value labels",
+    ["Totals", "Segments", "Off"],
+    index=0,
+    key="earnings_label_mode",
 )
-long["component"] = long["component"].map(
-    {
-        "take_home": "Take-home pay",
-        "contribution": "Contribution (from salary)",
-        "insurance": "Insurance premium",
-        "investment_return": "Investment return",
-    }
-)
-component_order = [
-    "Take-home pay",
-    "Contribution (from salary)",
-    "Insurance premium",
-    "Investment return",
+
+salary_segments = [
+    ("take_home", "Take-home pay", "#2b5c8f"),
+    ("contribution", "Contribution (from salary)", "#f0a202"),
+    ("insurance", "Insurance premium", "#d62728"),
 ]
-income_chart = (
-    alt.Chart(long)
-    .mark_bar()
-    .encode(
-        x=alt.X("year:O", title="Year", axis=alt.Axis(labelAngle=0)),
-        y=alt.Y("amount:Q", title=f"Annual income ({st.session_state.get('currency', 'HK$')})", stack=True),
-        color=alt.Color(
-            "component:N",
-            title=None,
-            sort=component_order,
-            scale=alt.Scale(
-                domain=component_order,
-                range=["#2b5c8f", "#f0a202", "#d62728", "#2ca02c"],
-            ),
-        ),
-        tooltip=[
-            alt.Tooltip("year:O", title="Year"),
-            alt.Tooltip("salary:Q", title="Full salary", format=",.0f"),
-            alt.Tooltip("component:N", title="Component"),
-            alt.Tooltip("amount:Q", title="Amount", format=",.0f"),
-        ],
-    )
-    .properties(height=340)
+max_total = float(np.nanmax(np.abs(schedule["salary"] + schedule["investment_return"]))) or 1.0
+
+income_fig = make_subplots(
+    rows=2,
+    cols=1,
+    shared_xaxes=True,
+    vertical_spacing=0.08,
+    row_heights=[0.74, 0.26],
 )
-st.altair_chart(income_chart, width="stretch")
+for column, name, color in salary_segments:
+    values = schedule[column].to_numpy(dtype=float)
+    segment_text = (
+        [compact_money(v) if abs(v) >= max_total * 0.05 else "" for v in values]
+        if label_mode == "Segments"
+        else None
+    )
+    income_fig.add_trace(
+        go.Bar(
+            x=years_x,
+            y=values,
+            name=name,
+            offsetgroup="salary",
+            marker_color=color,
+            text=segment_text,
+            textposition="inside",
+            insidetextanchor="middle",
+            cliponaxis=False,
+            hovertemplate=f"{name}<br>" + currency + "%{y:,.0f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+return_values = schedule["investment_return"].to_numpy(dtype=float)
+return_text = (
+    [compact_money(v) for v in return_values] if label_mode in {"Totals", "Segments"} else None
+)
+income_fig.add_trace(
+    go.Bar(
+        x=years_x,
+        y=return_values,
+        name="Investment return",
+        offsetgroup="return",
+        marker_color="#2ca02c",
+        text=return_text,
+        textposition="outside",
+        cliponaxis=False,
+        hovertemplate="Investment return<br>" + currency + "%{y:,.0f}<extra></extra>",
+    ),
+    row=1,
+    col=1,
+)
+
+if label_mode == "Totals":
+    for year_label, salary_value in zip(years_x, schedule["salary"]):
+        income_fig.add_annotation(
+            x=year_label,
+            y=float(salary_value),
+            xshift=-20,
+            yshift=-4 if salary_value >= 0 else 4,
+            text=compact_money(float(salary_value)),
+            showarrow=False,
+            font=dict(color="#1d3f63", size=11),
+            xanchor="center",
+            yanchor="bottom" if salary_value >= 0 else "top",
+        )
+
+salary_safe = schedule["salary"].replace(0, np.nan)
+ratio = schedule["investment_return"] / salary_safe * 100.0
+ratio_text = [f"{v:.0f}%" for v in ratio] if len(schedule) <= 15 else None
+income_fig.add_trace(
+    go.Scatter(
+        x=years_x,
+        y=ratio,
+        mode="lines+markers",
+        name="Return ÷ salary",
+        line=dict(color="#7f3c8d", width=2.5),
+        marker=dict(size=6),
+        text=ratio_text,
+        textposition="top center",
+        hovertemplate="%{x}<br>Return / salary: %{y:,.1f}%<extra></extra>",
+    ),
+    row=2,
+    col=1,
+)
+income_fig.add_hline(y=100, line_color="#7f3c8d", line_dash="dash", line_width=1.2, row=2, col=1)
+
+income_fig.update_layout(
+    barmode="stack",
+    bargap=0.22,
+    bargroupgap=0.06,
+    height=600,
+    margin=dict(l=20, r=20, t=40, b=20),
+    hovermode="x unified",
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+)
+income_fig.update_yaxes(
+    title_text=f"Annual amount ({currency})",
+    tickprefix=currency,
+    separatethousands=True,
+    row=1,
+    col=1,
+)
+income_fig.update_yaxes(title_text="Return ÷ salary (%)", row=2, col=1)
+income_fig.update_xaxes(title_text="Year", row=2, col=1, showgrid=False)
+st.plotly_chart(income_fig, width="stretch")
 st.caption(
-    "Bar height = take-home + contribution + insurance + investment return "
-    "= salary + investment return."
+    "Salary is stacked as take-home + contribution + insurance; the green bar beside it is "
+    "investment return. Total annual income = salary + investment return. "
+    "Hover any bar for exact amounts."
 )
 
 st.markdown("**Portfolio balance**")
-st.line_chart(
-    result.schedule.set_index("year")[
-        ["ending_portfolio"] + (["ending_portfolio_nominal"] if inflation else [])
-    ],
-    height=280,
-    width="stretch",
+portfolio_fig = go.Figure()
+portfolio_fig.add_trace(
+    go.Scatter(
+        x=years_x,
+        y=schedule["ending_portfolio"],
+        mode="lines+markers",
+        name=f"Portfolio ({result.valuation_label})",
+        line=dict(color="#1f4e78", width=2.8),
+        marker=dict(size=6),
+        hovertemplate="%{x}<br>" + currency + "%{y:,.0f}<extra></extra>",
+    )
 )
+if inflation:
+    portfolio_fig.add_trace(
+        go.Scatter(
+            x=years_x,
+            y=schedule["ending_portfolio_nominal"],
+            mode="lines",
+            name="Nominal (future dollars)",
+            line=dict(color="#f0a202", width=2, dash="dash"),
+            hovertemplate="%{x}<br>" + currency + "%{y:,.0f}<extra></extra>",
+        )
+    )
+portfolio_fig.add_annotation(
+    x=years_x[-1],
+    y=float(schedule["ending_portfolio"].iloc[-1]),
+    text=compact_money(float(schedule["ending_portfolio"].iloc[-1])),
+    showarrow=False,
+    xanchor="right",
+    yanchor="bottom",
+    yshift=8,
+    font=dict(color="#1f4e78", size=12),
+)
+portfolio_fig.update_layout(
+    height=320,
+    margin=dict(l=20, r=20, t=20, b=20),
+    hovermode="x unified",
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+)
+portfolio_fig.update_yaxes(
+    title_text=f"Portfolio value ({currency})",
+    tickprefix=currency,
+    separatethousands=True,
+)
+portfolio_fig.update_xaxes(title_text="Year")
+st.plotly_chart(portfolio_fig, width="stretch")
+
+visible_columns = [
+    "year",
+    "salary",
+    "take_home",
+    "contribution",
+    "insurance",
+    "investment_return",
+    "ending_portfolio",
+]
+visible_table = schedule[visible_columns].copy()
+for column in visible_columns[1:]:
+    visible_table[column] = visible_table[column].map(money)
+st.markdown("**Year-by-year numbers**")
+st.dataframe(visible_table, hide_index=True, width="stretch")
 
 with st.expander("Year-by-year projection"):
     columns = [
@@ -215,4 +362,4 @@ explainer(
     """,
 )
 
-st.caption("Source: `abc2.py` (the original plot is replaced with interactive Altair charts).")
+st.caption("Source: `abc2.py` (the original plot is replaced with interactive Plotly charts).")
