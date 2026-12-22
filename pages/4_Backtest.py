@@ -12,7 +12,7 @@ from core.backtest import (
     download_monthly_prices,
     rolling_backtest,
 )
-from ui import currency_selector, explainer, metrics, money, page_header, pct, show_table
+from ui import compact_money, currency_selector, explainer, metrics, money, page_header, pct, show_table
 
 page_header(
     "Weighted portfolio rolling backtest",
@@ -109,11 +109,11 @@ st.subheader(f"{years}-year rolling windows")
 metrics(
     [
         ("Windows tested", str(result.count)),
-        ("Median ending value", money(float(np.median(final)))),
-        ("Total contributed", money(result.total_contributed)),
-        ("Median profit", money(float(np.median(result.profits)))),
-        ("10th percentile", money(float(np.percentile(final, 10)))),
-        ("90th percentile", money(float(np.percentile(final, 90)))),
+        ("Median ending value", compact_money(float(np.median(final))), money(float(np.median(final)))),
+        ("Total contributed", compact_money(result.total_contributed), money(result.total_contributed)),
+        ("Median profit", compact_money(float(np.median(result.profits))), money(float(np.median(result.profits)))),
+        ("10th percentile", compact_money(float(np.percentile(final, 10))), money(float(np.percentile(final, 10)))),
+        ("90th percentile", compact_money(float(np.percentile(final, 90))), money(float(np.percentile(final, 90)))),
         ("Worst investment CAGR", pct(float(result.cagrs[worst]))),
         ("Best investment CAGR", pct(float(result.cagrs[best]))),
     ]
@@ -125,7 +125,7 @@ st.caption(
     f"Common history: {portfolio.start} to {portfolio.end}. "
     f"Best start {result.start_dates[best]} ({money(final[best])}), "
     f"worst start {result.start_dates[worst]} ({money(final[worst])}; ranked by ending value). "
-    "CAGR figures exclude contributions."
+    "CAGR figures exclude contributions. Hover KPI cards for exact amounts."
 )
 
 axis = np.arange(result.months + 1) / 12.0

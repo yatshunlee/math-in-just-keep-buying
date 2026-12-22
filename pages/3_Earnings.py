@@ -4,7 +4,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from core.earnings import simulate_earnings
-from ui import currency_selector, explainer, metrics, money, page_header, pct, show_table
+from ui import compact_money, currency_selector, explainer, metrics, money, page_header, pct, show_table
 
 page_header(
     "Salary vs investment returns",
@@ -52,12 +52,16 @@ st.subheader("Result")
 first = result.schedule.iloc[0]
 metrics(
     [
-        ("Total salary", money(result.total_job_income)),
-        ("Total take-home", money(result.total_take_home)),
-        ("Total insurance", money(result.total_insurance)),
-        ("Total investment return", money(result.total_investment_return)),
-        ("Ending portfolio", money(result.ending_portfolio)),
-        ("Year-1 take-home", money(float(first["take_home"]))),
+        ("Total salary", compact_money(result.total_job_income), money(result.total_job_income)),
+        ("Total take-home", compact_money(result.total_take_home), money(result.total_take_home)),
+        ("Total insurance", compact_money(result.total_insurance), money(result.total_insurance)),
+        (
+            "Total investment return",
+            compact_money(result.total_investment_return),
+            money(result.total_investment_return),
+        ),
+        ("Ending portfolio", compact_money(result.ending_portfolio), money(result.ending_portfolio)),
+        ("Year-1 take-home", compact_money(float(first["take_home"])), money(float(first["take_home"]))),
         ("Year-1 savings rate", pct(float(first["savings_rate"]))),
         ("Returns overtake salary", str(result.crossover_year or "never")),
     ]
@@ -84,17 +88,6 @@ if not negative.empty:
 currency = st.session_state.get("currency", "HK$")
 schedule = result.schedule
 years_x = schedule["year"].astype(str).tolist()
-
-
-def compact_money(value: float) -> str:
-    """Short bar labels that stay readable when amounts reach millions."""
-    sign = "-" if value < 0 else ""
-    amount = abs(value)
-    for suffix, divisor in [("B", 1e9), ("M", 1e6), ("k", 1e3)]:
-        if amount >= divisor:
-            number = f"{amount / divisor:,.1f}".rstrip("0").rstrip(".")
-            return f"{sign}{currency}{number}{suffix}"
-    return f"{sign}{currency}{amount:,.0f}"
 
 
 st.subheader("Annual income breakdown")

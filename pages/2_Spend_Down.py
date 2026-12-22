@@ -7,7 +7,7 @@ from core.savings import (
     simulate_savings,
     sustainable_spending,
 )
-from ui import currency_selector, explainer, metrics, money, page_header, pct, show_table
+from ui import compact_money, currency_selector, explainer, metrics, money, page_header, pct, show_table
 
 page_header(
     "How much do I need to keep buying?",
@@ -83,10 +83,10 @@ sustainable = max(
 st.subheader("Result")
 metrics(
     [
-        ("Ending balance", money(result.ending_balance)),
-        ("Needed to finish whole", money(required)),
-        ("Shortfall / surplus", money(initial - required)),
-        ("Sustainable annual spend", money(sustainable)),
+        ("Ending balance", compact_money(result.ending_balance), money(result.ending_balance)),
+        ("Needed to finish whole", compact_money(required), money(required)),
+        ("Shortfall / surplus", compact_money(initial - required), money(initial - required)),
+        ("Sustainable annual spend", compact_money(sustainable), money(sustainable)),
     ]
 )
 st.caption(

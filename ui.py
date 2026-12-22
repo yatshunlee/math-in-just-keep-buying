@@ -15,6 +15,20 @@ def money(value: float, symbol: str | None = None) -> str:
     return f"{symbol}{value:,.0f}"
 
 
+def compact_money(value: float, symbol: str | None = None) -> str:
+    """Short currency label for KPI cards (e.g. HK$1.23M), keeping exact value in help."""
+    symbol = symbol or st.session_state.get("currency", "HK$")
+    if value != value:  # NaN
+        return "n/a"
+    sign = "-" if value < 0 else ""
+    amount = abs(value)
+    for suffix, divisor in [("B", 1e9), ("M", 1e6), ("k", 1e3)]:
+        if amount >= divisor:
+            number = f"{amount / divisor:,.2f}".rstrip("0").rstrip(".")
+            return f"{sign}{symbol}{number}{suffix}"
+    return f"{sign}{symbol}{amount:,.0f}"
+
+
 def pct(value: float) -> str:
     return f"{value * 100:,.1f}%"
 
@@ -29,11 +43,20 @@ def explainer(title: str, body: str) -> None:
         st.markdown(body)
 
 
-def metrics(items: Iterable[tuple[str, str]]) -> None:
-    columns = st.columns(len(items))
-    for column, (label, value) in zip(columns, items):
-        with column:
-            st.metric(label, value)
+def metrics(items: Iterable[tuple[str, str] | tuple[str, str, str]], per_row: int = 4) -> None:
+    """Render KPI cards in a multi-row grid so labels and values stay readable.
+
+    An optional third element is shown as a hover tooltip (use it for exact
+    amounts when the displayed value is abbreviated).
+    """
+    cards = list(items)
+    for start in range(0, len(cards), per_row):
+        row = cards[start : start + per_row]
+        columns = st.columns(len(row), gap="medium")
+        for column, card in zip(columns, row):
+            label, value, *rest = card
+            with column:
+                st.metric(label, value, help=rest[0] if rest else None)
 
 
 def show_table(
