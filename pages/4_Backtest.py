@@ -1,8 +1,7 @@
-import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 from scipy import stats
 
@@ -576,25 +575,16 @@ bear_months = int((known["regime"] == "Bearish").sum())
 total_known = bull_months + bear_months
 bull_pct = bull_months / total_known if total_known else float("nan")
 
-regime_fig, (price_ax, dd_ax) = plt.subplots(
-    2,
-    1,
-    figsize=(11, 6.8),
-    sharex=True,
-    gridspec_kw={"height_ratios": [3, 1.2]},
+regime_fig = make_subplots(
+    rows=2,
+    cols=1,
+    shared_xaxes=True,
+    vertical_spacing=0.06,
+    row_heights=[0.72, 0.28],
 )
 
-price_ax.plot(regime.index, regime["price"], color="#1f4e78", linewidth=1.6, label="Monthly adjusted close")
-price_ax.plot(
-    regime.index,
-    regime["sma"],
-    color="#f39c12",
-    linewidth=1.4,
-    label=f"{regime_window}-month SMA",
-)
-price_ax.set_yscale("log")
-price_ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda value, _: f"{value:,.0f}"))
-
+# Regime shading
+shapes = []
 start = None
 current = None
 prev_date = None
@@ -602,40 +592,40 @@ for date, row in regime.iterrows():
     label = row["regime"]
     if label != current:
         if current in {"Bullish", "Bearish"} and start is not None and prev_date is not None:
-            color = "#2ca02c" if current == "Bullish" else "#d62728"
-            price_ax.axvspan(start, prev_date, color=color, alpha=0.08)
-            dd_ax.axvspan(start, prev_date, color=color, alpha=0.08)
+            color = "rgba(44,160,44,0.10)" if current == "Bullish" else "rgba(214,39,40,0.10)"
+            for row_idx in (1, 2):
+                shapes.append(dict(type="rect", xref="x", yref=f"y{row_idx} domain" if row_idx == 2 else "y domain",
+                                   x0=start, x1=prev_date, y0=0, y1=1, fillcolor=color, line=dict(width=0), layer="below"))
         start = date
         current = label
     prev_date = date
 if current in {"Bullish", "Bearish"} and start is not None and prev_date is not None:
-    color = "#2ca02c" if current == "Bullish" else "#d62728"
-    price_ax.axvspan(start, prev_date, color=color, alpha=0.08)
-    dd_ax.axvspan(start, prev_date, color=color, alpha=0.08)
+    color = "rgba(44,160,44,0.10)" if current == "Bullish" else "rgba(214,39,40,0.10)"
+    for row_idx in (1, 2):
+        shapes.append(dict(type="rect", xref="x", yref=f"y{row_idx} domain" if row_idx == 2 else "y domain",
+                           x0=start, x1=prev_date, y0=0, y1=1, fillcolor=color, line=dict(width=0), layer="below"))
 
-from matplotlib.patches import Patch
+regime_fig.add_trace(go.Scatter(x=regime.index, y=regime["price"], mode="lines", name="Monthly adjusted close", line=dict(color="#1f4e78", width=1.8)), row=1, col=1)
+regime_fig.add_trace(go.Scatter(x=regime.index, y=regime["sma"], mode="lines", name=f"{regime_window}-month SMA", line=dict(color="#f39c12", width=1.5)), row=1, col=1)
+# Legend proxies for shading
+regime_fig.add_trace(go.Scatter(x=[None], y=[None], mode="lines", line=dict(color="rgba(44,160,44,0.5)", width=10), name="Bullish (price >= SMA)"))
+regime_fig.add_trace(go.Scatter(x=[None], y=[None], mode="lines", line=dict(color="rgba(214,39,40,0.5)", width=10), name="Bearish (price < SMA)"))
 
-handles, labels = price_ax.get_legend_handles_labels()
-handles.extend(
-    [
-        Patch(facecolor="#2ca02c", alpha=0.18, label="Bullish (price >= SMA)"),
-        Patch(facecolor="#d62728", alpha=0.18, label="Bearish (price < SMA)"),
-    ]
+regime_fig.add_trace(go.Scatter(x=regime.index, y=regime["drawdown"] * 100, mode="lines", name="Drawdown from peak", line=dict(color="#7f3c8d", width=1.3), showlegend=True), row=2, col=1)
+regime_fig.add_hline(y=0, line_color="black", line_width=0.8, row=2, col=1)
+
+regime_fig.update_layout(
+    title=f"{ref_labels[ref_ticker]} ({ref_ticker}) price trend and regime",
+    shapes=shapes,
+    height=620,
+    margin=dict(l=20, r=20, t=45, b=20),
+    hovermode="x unified",
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
 )
-price_ax.set_title(f"{ref_labels[ref_ticker]} ({ref_ticker}) price trend and regime", fontsize=12)
-price_ax.set_ylabel("Adjusted close (log scale)")
-price_ax.grid(True, linestyle="--", alpha=0.35)
-price_ax.legend(handles=handles, loc="upper left", fontsize=9)
-
-dd_ax.plot(regime.index, regime["drawdown"] * 100, color="#7f3c8d", linewidth=1.2, label="Drawdown from peak")
-dd_ax.axhline(0, color="black", linewidth=0.8)
-dd_ax.set_ylabel("Drawdown (%)")
-dd_ax.set_xlabel("Date")
-dd_ax.grid(True, linestyle="--", alpha=0.35)
-dd_ax.legend(loc="lower left", fontsize=9)
-regime_fig.tight_layout()
-st.pyplot(regime_fig)
-plt.close(regime_fig)
+regime_fig.update_yaxes(type="log", title_text="Adjusted close (log scale)", row=1, col=1)
+regime_fig.update_yaxes(title_text="Drawdown (%)", row=2, col=1)
+regime_fig.update_xaxes(title_text="Date", row=2, col=1)
+st.plotly_chart(regime_fig, width="stretch")
 
 st.caption(
     f"Classified months: {total_known} ({bull_months} bullish, {bear_months} bearish; "
