@@ -12,6 +12,7 @@ from core.backtest import (
     download_monthly_prices,
     rolling_backtest,
 )
+from core.regime_inference import build_monthly_tuples, run_regime_inference
 from ui import compact_money, currency_selector, explainer, metrics, money, page_header, pct, show_table
 
 page_header(
@@ -364,154 +365,292 @@ regime = classify_regime(prices_by_ticker[ref_ticker], window=regime_window)
 regime_map = {date.strftime("%Y-%m"): label for date, label in regime["regime"].items()}
 start_regimes = np.array([regime_map.get(start, "Unknown") for start in result.start_dates])
 
-fig = go.Figure()
+show_all = show_paths == "All starts"
+path_mask = np.zeros(result.count, dtype=bool)
+if show_all or show_paths == "Started bullish":
+    path_mask |= start_regimes == "Bullish"
+if show_all or show_paths == "Started bearish":
+    path_mask |= start_regimes == "Bearish"
+if show_all or show_paths == "Started unknown":
+    path_mask |= start_regimes == "Unknown"
+# Draw paths in chronological order of their start date.
+path_order = sorted(np.where(path_mask)[0].tolist(), key=lambda idx: result.start_dates[idx])
 
-def add_path_group(name: str, mask: np.ndarray, color: str, legend_rank: int) -> None:
-    indices = np.where(mask)[0]
-    if len(indices) == 0:
-        return
-    xs: list[float | None] = []
-    ys: list[float | None] = []
-    hover: list[str | None] = []
-    for idx in indices:
+legend_colors = {"Bullish": "#6aa86a", "Bearish": "#d07a7a", "Unknown": "#8c8c8c"}
+
+# Reset playback whenever the underlying configuration changes.
+config_sig = (
+    years,
+    ref_ticker,
+    regime_window,
+    show_paths,
+    initial_capital,
+    monthly_contribution,
+    contribution_timing,
+    data_start,
+    rebalance,
+    tuple(ticker for _, ticker in assets),
+)
+if st.session_state.get("spaghetti_config") != config_sig:
+    st.session_state.spaghetti_config = config_sig
+    st.session_state.spaghetti_shown = 0
+    st.session_state.spaghetti_playing = False
+
+chart_title = f"All rolling {years}-year portfolio paths ({result.count} windows)"
+shown_regimes = start_regimes[path_order] if path_order else np.array([], dtype=object)
+
+# Regime labels along the full price timeline, so each cohort's path can be
+# summarized without slicing past the end of start_regimes.
+all_regime_labels = regime["regime"].tolist()
+
+
+def _path_regime_summary(idx: int) -> tuple[float, float]:
+    path_labels = all_regime_labels[idx : idx + result.months]
+    known = [label for label in path_labels if label != "Unknown"]
+    bullish_share = (
+        sum(label == "Bullish" for label in known) / len(known) if known else float("nan")
+    )
+    late = [label for label in path_labels[result.months // 2 :] if label != "Unknown"]
+    late_bearish_share = (
+        sum(label == "Bearish" for label in late) / len(late) if late else float("nan")
+    )
+    return bullish_share, late_bearish_share
+
+
+path_regime_stats = {idx: _path_regime_summary(idx) for idx in path_order}
+
+
+def build_spaghetti_figure(shown_count: int) -> go.Figure:
+    """Draw the first shown_count paths (in start-date order) plus static highlights."""
+    fig = go.Figure()
+    for pos, idx in enumerate(path_order[:shown_count]):
         regime_label = start_regimes[idx]
+        is_latest = pos == shown_count - 1
+        bull_share, late_bear_share = path_regime_stats[idx]
         label = (
             f"Start {result.start_dates[idx]} ({regime_label})<br>"
+            f"Path regime: {pct(bull_share)} bullish, "
+            f"2nd half bearish {pct(late_bear_share)}<br>"
             f"End {result.end_dates[idx]}<br>"
             f"Ending value {money(result.final_values[idx])}<br>"
             f"Investment CAGR {pct(result.cagrs[idx])}"
         )
-        xs.extend(axis.tolist())
-        xs.append(None)
-        ys.extend(result.windows[idx].tolist())
-        ys.append(None)
-        hover.extend([label] * len(axis))
-        hover.append(None)
+        fig.add_trace(
+            go.Scattergl(
+                x=axis,
+                y=result.windows[idx],
+                mode="lines",
+                line=dict(
+                    color=legend_colors[regime_label],
+                    width=2.5 if is_latest else 1,
+                ),
+                opacity=1.0 if is_latest else 0.18,
+                text=[label] * len(axis),
+                hoverinfo="text",
+                showlegend=False,
+            )
+        )
+
+    # One legend entry per start-regime color (paths stay out of the legend).
+    for regime_name, color in legend_colors.items():
+        count = int(np.sum(shown_regimes == regime_name))
+        if count:
+            fig.add_trace(
+                go.Scattergl(
+                    x=[None],
+                    y=[None],
+                    mode="lines",
+                    line=dict(color=color, width=3),
+                    name=f"Started {regime_name.lower()} ({count})",
+                    hoverinfo="skip",
+                    legendrank=10 + list(legend_colors).index(regime_name),
+                )
+            )
+
     fig.add_trace(
-        go.Scattergl(
-            x=xs,
-            y=ys,
+        go.Scatter(
+            x=axis,
+            y=percentiles["p90"],
             mode="lines",
-            name=f"{name} ({len(indices)})",
-            line=dict(color=color, width=1),
-            opacity=0.18,
-            text=hover,
-            hoverinfo="text",
-            legendrank=legend_rank,
+            line=dict(width=0),
+            showlegend=False,
+            hoverinfo="skip",
+            legendrank=20,
         )
     )
+    fig.add_trace(
+        go.Scatter(
+            x=axis,
+            y=percentiles["p10"],
+            mode="lines",
+            fill="tonexty",
+            fillcolor="rgba(52, 152, 219, 0.18)",
+            line=dict(width=0),
+            name="10th–90th percentile band",
+            hoverinfo="skip",
+            legendrank=21,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=axis,
+            y=percentiles["p50"],
+            mode="lines",
+            name="Median path",
+            line=dict(color="#1f4e78", width=3),
+            hovertemplate="Year %{x:.2f}<br>Median %{y:,.0f}<extra></extra>",
+            legendrank=22,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=axis,
+            y=result.windows[best],
+            mode="lines",
+            name=f"Best ({result.start_dates[best]})",
+            line=dict(color="#2ca02c", width=2.5),
+            hovertemplate=(
+                f"Best start {result.start_dates[best]}<br>"
+                "Year %{x:.2f}<br>"
+                f"Value {currency}%{{y:,.0f}}<extra></extra>"
+            ),
+            legendrank=23,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=axis,
+            y=result.windows[worst],
+            mode="lines",
+            name=f"Worst ({result.start_dates[worst]})",
+            line=dict(color="#d62728", width=2.5),
+            hovertemplate=(
+                f"Worst start {result.start_dates[worst]}<br>"
+                "Year %{x:.2f}<br>"
+                f"Value {currency}%{{y:,.0f}}<extra></extra>"
+            ),
+            legendrank=24,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=axis,
+            y=no_investment,
+            mode="lines",
+            name="No investment (cash only)",
+            line=dict(color="#7f3c8d", width=2, dash="dot"),
+            hovertemplate=(
+                "No investment (cash only)<br>"
+                "Year %{x:.2f}<br>"
+                f"Value {currency}%{{y:,.0f}}<extra></extra>"
+            ),
+            legendrank=25,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[axis[0], axis[-1]],
+            y=[result.initial_capital, result.initial_capital],
+            mode="lines",
+            name="Initial capital",
+            line=dict(color="black", width=1.5, dash="dash"),
+            hovertemplate=f"Initial capital {money(result.initial_capital)}<extra></extra>",
+            legendrank=26,
+        )
+    )
+    fig.update_layout(
+        title=f"{chart_title} — {shown_count}/{len(path_order)} paths shown",
+        xaxis_title="Years invested",
+        yaxis_title=f"Portfolio value ({currency})",
+        yaxis_tickprefix=currency,
+        yaxis_separatethousands=True,
+        hovermode="closest",
+        legend=dict(orientation="v"),
+        height=560,
+        margin=dict(l=20, r=20, t=50, b=20),
+    )
+    return fig
 
-show_all = show_paths == "All starts"
-if show_all or show_paths == "Started bullish":
-    add_path_group("Started bullish", start_regimes == "Bullish", "#6aa86a", 10)
-if show_all or show_paths == "Started bearish":
-    add_path_group("Started bearish", start_regimes == "Bearish", "#d07a7a", 11)
-if show_all or show_paths == "Started unknown":
-    add_path_group("Started unknown", start_regimes == "Unknown", "#8c8c8c", 12)
 
-fig.add_trace(
-    go.Scatter(
-        x=axis,
-        y=percentiles["p90"],
-        mode="lines",
-        line=dict(width=0),
-        showlegend=False,
-        hoverinfo="skip",
-        legendrank=20,
-    )
+def render_spaghetti_panel(key_suffix: str) -> None:
+    shown = int(st.session_state.spaghetti_shown)
+    playing = bool(st.session_state.spaghetti_playing)
+    play_col, stop_col, _ = st.columns([1, 1, 3])
+    with play_col:
+        if st.button("▶ Play", key=f"spag_play_{key_suffix}"):
+            st.session_state.spaghetti_shown = 0
+            st.session_state.spaghetti_playing = True
+            st.rerun()  # mount the auto-updating fragment
+    with stop_col:
+        if st.button("⏸ Stop", key=f"spag_stop_{key_suffix}", disabled=not playing):
+            st.session_state.spaghetti_playing = False
+            st.rerun()
+
+    # Explicit status container — always visible, updates live during playback.
+    with st.container(border=True):
+        month_col, detail_col = st.columns([1, 3])
+        if shown and shown <= len(path_order):
+            idx = path_order[shown - 1]
+            bull_share, late_bear_share = path_regime_stats[idx]
+            path_label = (
+                f"{pct(bull_share)} bullish"
+                if np.isfinite(bull_share)
+                else "Unknown"
+            )
+            month_col.metric("Current start month", result.start_dates[idx])
+            detail_col.markdown(
+                f"**Entry regime:** {start_regimes[idx]} · "
+                f"**Path regime:** {path_label} of known months "
+                f"(second-half bearish share {pct(late_bear_share)}) · "
+                f"**Ending value:** {money(result.final_values[idx])} · "
+                f"**Investment CAGR:** {pct(result.cagrs[idx])} · "
+                f"**Path {shown} of {len(path_order)}**"
+                + (
+                    " · *Finished — press ▶ Play to replay*"
+                    if shown == len(path_order) and not playing
+                    else ""
+                )
+            )
+        else:
+            month_col.metric("Current start month", "—")
+            detail_col.markdown(
+                f"Press **▶ Play** to reveal {len(path_order)} paths in start-date order "
+                f"({result.start_dates[path_order[0]]} → {result.start_dates[path_order[-1]]}), "
+                "one every 0.15s."
+            )
+
+    st.plotly_chart(build_spaghetti_figure(shown), width="stretch")
+
+
+@st.fragment
+def spaghetti_idle() -> None:
+    render_spaghetti_panel("idle")
+
+
+@st.fragment(run_every="0.15s")
+def spaghetti_playing() -> None:
+    if st.session_state.spaghetti_shown < len(path_order):
+        st.session_state.spaghetti_shown += 1
+    else:
+        st.session_state.spaghetti_playing = False
+    render_spaghetti_panel("playing")
+
+
+if st.session_state.spaghetti_playing:
+    spaghetti_playing()
+else:
+    spaghetti_idle()
+
+st.caption(
+    "**Entry regime** is the reference instrument's regime at the cohort's start month. "
+    "**Path regime** summarizes the whole holding period: the share of known-regime months "
+    "that were Bullish (0% = all bearish, 100% = all bullish). **Second-half bearish share** "
+    "is the fraction of months in the *last half* of the holding period (e.g. years 6–10 of a "
+    "10-year cohort) that were Bearish — for DCA, late bearish months hurt more because most "
+    "capital is invested by then. Click ▶ Play to reveal the paths in start-date order "
+    "(0.15s per line; the newest path is solid, earlier ones fade to faint); ⏸ Stop halts. "
+    "It does not loop; press Play again or change any input to restart."
 )
-fig.add_trace(
-    go.Scatter(
-        x=axis,
-        y=percentiles["p10"],
-        mode="lines",
-        fill="tonexty",
-        fillcolor="rgba(52, 152, 219, 0.18)",
-        line=dict(width=0),
-        name="10th–90th percentile band",
-        hoverinfo="skip",
-        legendrank=21,
-    )
-)
-fig.add_trace(
-    go.Scatter(
-        x=axis,
-        y=percentiles["p50"],
-        mode="lines",
-        name="Median path",
-        line=dict(color="#1f4e78", width=3),
-        hovertemplate="Year %{x:.2f}<br>Median %{y:,.0f}<extra></extra>",
-        legendrank=22,
-    )
-)
-fig.add_trace(
-    go.Scatter(
-        x=axis,
-        y=result.windows[best],
-        mode="lines",
-        name=f"Best ({result.start_dates[best]})",
-        line=dict(color="#2ca02c", width=2.5),
-        hovertemplate=(
-            f"Best start {result.start_dates[best]}<br>"
-            "Year %{x:.2f}<br>"
-            f"Value {currency}%{{y:,.0f}}<extra></extra>"
-        ),
-        legendrank=23,
-    )
-)
-fig.add_trace(
-    go.Scatter(
-        x=axis,
-        y=result.windows[worst],
-        mode="lines",
-        name=f"Worst ({result.start_dates[worst]})",
-        line=dict(color="#d62728", width=2.5),
-        hovertemplate=(
-            f"Worst start {result.start_dates[worst]}<br>"
-            "Year %{x:.2f}<br>"
-            f"Value {currency}%{{y:,.0f}}<extra></extra>"
-        ),
-        legendrank=24,
-    )
-)
-fig.add_trace(
-    go.Scatter(
-        x=axis,
-        y=no_investment,
-        mode="lines",
-        name="No investment (cash only)",
-        line=dict(color="#7f3c8d", width=2, dash="dot"),
-        hovertemplate=(
-            "No investment (cash only)<br>"
-            "Year %{x:.2f}<br>"
-            f"Value {currency}%{{y:,.0f}}<extra></extra>"
-        ),
-        legendrank=25,
-    )
-)
-fig.add_trace(
-    go.Scatter(
-        x=[axis[0], axis[-1]],
-        y=[result.initial_capital, result.initial_capital],
-        mode="lines",
-        name="Initial capital",
-        line=dict(color="black", width=1.5, dash="dash"),
-        hovertemplate=f"Initial capital {money(result.initial_capital)}<extra></extra>",
-        legendrank=26,
-    )
-)
-fig.update_layout(
-    title=f"All rolling {years}-year portfolio paths ({result.count} windows)",
-    xaxis_title="Years invested",
-    yaxis_title=f"Portfolio value ({currency})",
-    yaxis_tickprefix=currency,
-    yaxis_separatethousands=True,
-    hovermode="closest",
-    legend=dict(orientation="v"),
-    height=560,
-    margin=dict(l=20, r=20, t=50, b=20),
-)
-st.plotly_chart(fig, width="stretch")
 
 st.markdown("**Distribution of ending values**")
 bins = pd.cut(final, bins=min(30, max(5, result.count // 3)))
@@ -531,39 +670,219 @@ st.caption(
     f"(the first {regime_window - 1} months for a {regime_window}-month window)."
 )
 
-bull_ends = final[start_regimes == "Bullish"]
-bear_ends = final[start_regimes == "Bearish"]
-st.markdown("**Bullish-start vs bearish-start ending values (rank-based test)**")
-if len(bull_ends) >= 1 and len(bear_ends) >= 1:
-    u_stat, p_value = stats.mannwhitneyu(bull_ends, bear_ends, alternative="two-sided")
-    n_bull = len(bull_ends)
-    n_bear = len(bear_ends)
-    median_diff = float(np.median(bull_ends) - np.median(bear_ends))
-    # Common-language effect size: P(bullish window > bearish window) + 0.5*P(tie)
-    rank_sum_bull = u_stat + n_bull * (n_bull + 1) / 2
-    auc = u_stat / (n_bull * n_bear) if n_bull * n_bear else float("nan")
-    test_stats = pd.DataFrame(
-        [
-            {"metric": "Bullish starts (count)", "value": f"{n_bull}"},
-            {"metric": "Bearish starts (count)", "value": f"{n_bear}"},
-            {"metric": "Bullish median ending value", "value": money(float(np.median(bull_ends)))},
-            {"metric": "Bearish median ending value", "value": money(float(np.median(bear_ends)))},
-            {"metric": "Median difference (bullish - bearish)", "value": money(median_diff)},
-            {"metric": "Bullish mean ending value", "value": money(float(np.mean(bull_ends)))},
-            {"metric": "Bearish mean ending value", "value": money(float(np.mean(bear_ends)))},
-            {"metric": "Mann–Whitney U", "value": f"{u_stat:.1f}"},
-            {"metric": "p-value (two-sided)", "value": f"{p_value:.4g}"},
-            {"metric": "P(bullish > bearish)", "value": pct(auc)},
-        ]
+st.markdown("**Does entry regime matter for DCA? (corrected inference)**")
+st.caption(
+    "Overlapping cohorts are not independent: two starts l months apart share k − l returns "
+    "(k = "
+    f"{result.months} months). Naive rank/t tests treat them as independent, so the tests below "
+    "use Newey–West HAC standard errors, a block bootstrap of the base monthly tuples, and "
+    "regime-blind placebo nulls."
+)
+
+with st.expander("Inference settings", expanded=False):
+    boot_reps = st.slider("Bootstrap & placebo replicates", 100, 1_000, 400, 100)
+    mean_block = st.slider(
+        "Stationary bootstrap mean block (months)",
+        max(6, regime_window),
+        60,
+        max(12, regime_window),
+        help="Longer blocks preserve regime persistence (sticky bull/bear spells).",
     )
-    st.dataframe(test_stats, hide_index=True, width="stretch")
-    st.caption(
-        "Mann–Whitney U is a rank-based test (no normality assumption). "
-        "P(bullish > bearish) is the probability a randomly picked bullish-start window ends above a randomly picked bearish-start one. "
-        "Rolling windows overlap, so observations are not independent; treat p-values as descriptive, not strict significance."
+    show_lag_sensitivity = st.checkbox("Show HAC bandwidth sensitivity", value=False)
+
+try:
+    tuples = build_monthly_tuples(
+        prices_by_ticker, portfolio.weights, rebalance, ref_ticker, regime_window
     )
+    inference = run_regime_inference(
+        tuples,
+        months=result.months,
+        initial_capital=initial_capital,
+        monthly_contribution=monthly_contribution,
+        contribution_timing="end" if contribution_timing.startswith("End") else "beginning",
+        bootstrap_reps=boot_reps,
+        mean_block_length=mean_block,
+    )
+except Exception as exc:
+    st.info(f"Regime inference unavailable: {exc}")
 else:
-    st.info("Need at least 1 bullish-start and 1 bearish-start window to compare groups.")
+    def _fmt_inference_metric(metric: str, value: float) -> str:
+        if metric in {"Bullish starts", "Bearish starts"}:
+            return f"{value:.0f}"
+        if "HAC t" in metric:
+            return f"{value:.3f}"
+        if "Placebo p" in metric or "HAC p" in metric:
+            return f"{value:.4g}"
+        if "SE" in metric:
+            return money(float(value)) if abs(value) >= 1_000 else f"{value:,.2f}"
+        return money(float(value))
+
+    pivoted = inference.summary.set_index("strategy").T
+    pivoted.index.name = "Metric"
+    formatted_summary = pivoted.copy()
+    for metric in formatted_summary.index:
+        formatted_summary.loc[metric] = formatted_summary.loc[metric].map(
+            lambda v, m=metric: _fmt_inference_metric(m, v)
+        )
+    st.dataframe(formatted_summary, width="stretch")
+    st.caption(
+        "H0: E[Y_t | S_t = Bullish] = E[Y_t | S_t = Bearish], where Y_t is the "
+        f"{result.months}-month cohort ending value starting at month t. "
+        f"Newey–West HAC uses Bartlett lag k − 1 = {inference.months - 1} months, which covers "
+        "every overlapping pair. The block bootstrap resamples contiguous blocks of base monthly "
+        f"(asset returns, S_t) tuples with mean length {mean_block} months, rebuilds the "
+        f"{regime_window}-month SMA regime and the DCA/lump-sum paths inside each replicate, and "
+        "gives sampling uncertainty for the spread (CI is not a test of H0). "
+        "Placebos shift or shuffle regime labels (or draw unconditional cohorts of the same "
+        f"sizes n_A = {inference.n_bullish}, n_B = {inference.n_bearish}) while leaving returns "
+        "unchanged; the circular shift keeps sticky regime durations, so its p-value asks whether "
+        "the observed spread beats what persistent regimes produce by coincidence."
+    )
+
+    if show_lag_sensitivity:
+        st.markdown("**HAC bandwidth sensitivity**")
+        lag_display = inference.lag_sensitivity.copy()
+        for column in ("Entry spread", "HAC SE"):
+            lag_display[column] = lag_display[column].map(money)
+        for column in ("HAC t", "HAC p"):
+            lag_display[column] = lag_display[column].map(lambda v: f"{v:.4g}")
+        st.dataframe(lag_display, hide_index=True, width="stretch")
+
+    dist_fig = make_subplots(
+        rows=2,
+        cols=2,
+        subplot_titles=[
+            f"DCA: block-bootstrap Δ ({boot_reps} reps)",
+            f"Lump-sum: block-bootstrap Δ ({boot_reps} reps)",
+            "DCA: regime-blind placebo Δ (circular shift)",
+            "Lump-sum: regime-blind placebo Δ (circular shift)",
+        ],
+    )
+    for col_index, strategy in enumerate(["DCA", "Lump-sum"], start=1):
+        observed_delta = float(
+            inference.summary.loc[
+                inference.summary["strategy"] == strategy, "Entry spread (bullish - bearish)"
+            ].iloc[0]
+        )
+        dist_fig.add_trace(
+            go.Histogram(
+                x=inference.bootstrap_delta[strategy],
+                name=f"{strategy} bootstrap",
+                marker_color="#1f4e78",
+                opacity=0.65,
+                nbinsx=35,
+                hovertemplate="Δ " + currency + "%{x:,.0f}<br>Replicates %{y}<extra></extra>",
+            ),
+            row=1,
+            col=col_index,
+        )
+        dist_fig.add_trace(
+            go.Histogram(
+                x=inference.placebo_delta[strategy]["Circular regime shift (sticky)"],
+                name=f"{strategy} placebo",
+                marker_color="#8c8c8c",
+                opacity=0.65,
+                nbinsx=35,
+                hovertemplate="Placebo Δ " + currency + "%{x:,.0f}<br>Replicates %{y}<extra></extra>",
+            ),
+            row=2,
+            col=col_index,
+        )
+        for row_index in (1, 2):
+            dist_fig.add_vline(
+                x=observed_delta,
+                line_color="#d62728",
+                line_width=2,
+                row=row_index,
+                col=col_index,
+            )
+    dist_fig.update_layout(
+        height=520,
+        barmode="overlay",
+        showlegend=False,
+        margin=dict(l=20, r=20, t=60, b=20),
+    )
+    dist_fig.update_xaxes(tickprefix=currency, separatethousands=True)
+    dist_fig.update_yaxes(title_text="Replicates")
+    st.plotly_chart(dist_fig, width="stretch")
+
+    st.markdown("**Entry regime vs path regime (DCA and lump-sum side by side)**")
+    path_pivot = inference.entry_vs_path.pivot(
+        index=["model", "term"], columns="strategy", values=["coefficient", "HAC t", "HAC p"]
+    )
+    path_display = pd.DataFrame(
+        {
+            strategy: [
+                f"{money(float(path_pivot[('coefficient', strategy)].iloc[i]))} "
+                f"(HAC t {path_pivot[('HAC t', strategy)].iloc[i]:.2f}, "
+                f"p {path_pivot[('HAC p', strategy)].iloc[i]:.3f})"
+                for i in range(len(path_pivot))
+            ]
+            for strategy in ["DCA", "Lump-sum"]
+        },
+        index=path_pivot.index,
+    )
+    st.dataframe(path_display, width="stretch")
+    st.caption(
+        "Entry bullish is a 0/1 dummy for S_t at the cohort's start; path bullish share is the "
+        "fraction of known-regime months over the k-month path (its coefficient is the move from "
+        "an all-bearish to an all-bullish path). Both use HAC lag k − 1. "
+        "For DCA, a crash in the second half can hurt more than an entry crash because far more "
+        "capital is invested by then — compare the DCA and lump-sum columns, and the second-half "
+        f"bearish share: bullish starts {pct(inference.late_bearish_share['Bullish start'])}, "
+        f"bearish starts {pct(inference.late_bearish_share['Bearish start'])}."
+    )
+
+    with st.expander("How to read these tests (plain English)", expanded=True):
+        st.markdown(
+            f"""
+            **What is a cohort?** Pick one start month and hold for {result.months} months
+            ({years} years). That is one cohort, with ending value $Y_t$. There are
+            {result.count} overlapping cohorts; starts one month apart share
+            {result.months - 1} months of returns, so they are **not** independent observations.
+
+            **Entry vs path**
+            - **Entry** is the regime $S_t$ at the *single start month*: `Bullish` = 1,
+              `Bearish` = 0 (`Unknown` SMA warm-up months are skipped). It asks whether
+              *starting* in a bullish month predicts a higher ending value.
+            - **Path** is what happened over the *entire {years}-year holding period*,
+              summarized as `path bullish share`: the fraction of known-regime months in the
+              cohort that were Bullish (0 = all bearish, 1 = all bullish). Its coefficient is
+              the dollar change from a fully bearish decade to a fully bullish one — divide by
+              10 to read a +10 percentage-point change.
+
+            **What does `model` mean?** It is the regression used to produce that row:
+            - `Entry only`: $Y_t = \\alpha + \\beta \\cdot \\mathbf{{1}}(S_t = \\text{{Bullish}}) + \\varepsilon_t$.
+              $\\beta$ is simply the bullish-start minus bearish-start average ending value,
+              ignoring what happened afterwards.
+            - `Path only`: $Y_t = \\alpha + \\gamma \\cdot \\text{{path\\_bullish\\_share}}_t + \\varepsilon_t$.
+              Asks whether the overall bull/bear mix matters, regardless of the exact start month.
+            - `Entry + path`: includes both. Here $\\beta$ is the *extra* effect of starting
+              bullish **after accounting for the path that followed**. Because regimes are sticky,
+              a bullish start is usually followed by a bullish decade; if $\\beta$ shrinks compared
+              with `Entry only`, most of the apparent "entry effect" was actually the path.
+
+            **DCA vs Lump-sum:** DCA adds a fixed amount every month, so most of the money is
+            invested late — a crash in years 5–8 can hurt more than a crash in year 1. Lump-sum
+            invests only the initial capital at entry, isolating the market path from the
+            contribution schedule. Always read the two columns side by side before crediting
+            $S_t$ for a later drawdown.
+
+            **Reading a cell:** `amount (HAC t, p)` = estimated dollar effect, Newey–West
+            $t$-statistic with Bartlett bandwidth $k - 1 = {inference.months - 1}$ months (so
+            overlap covariance enters the standard error), and two-sided $p$-value. Roughly,
+            $|t| \\gtrsim 2$ is a signal, but treat $p$-values as descriptive.
+
+            **Bootstrap vs placebo:** the stationary block bootstrap resamples contiguous blocks
+            of the *base monthly* tuples (asset returns + $S_t$), rebuilds the portfolio, SMA
+            regime labels and DCA/lump-sum paths inside each replicate, and gives a 95% CI for
+            the spread — sampling uncertainty, **not** a test of $H_0$. The placebo shifts or
+            shuffles regime labels (or draws unconditional cohorts of the same
+            $n_A = {inference.n_bullish}$, $n_B = {inference.n_bearish}$) while leaving returns
+            untouched. The circular shift keeps sticky regime durations, so its $p$-value asks
+            whether the observed spread beats what persistent regimes produce by coincidence.
+            """
+        )
 
 st.subheader("Bullish / bearish regime (reference instrument)")
 st.caption(
